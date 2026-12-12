@@ -1,24 +1,55 @@
 /* Equipcn: заявки, UTM, аналитика. Подключается на всех страницах сайта.
    Настройки приходят из window.EQ_CFG (вставляет build.py из data/tracking.json):
-   {endpoint, conv:{form,whatsapp,phone}, gtm:boolean, wa:'8618811309532'} */
+   {endpoint, conv:{form,whatsapp,phone}, gtm:boolean, wa:'77787586354'} */
 (function () {
   'use strict';
   var CFG = window.EQ_CFG || {};
-  var WA = 'https://wa.me/' + (CFG.wa || '8618811309532');
+  var WA = 'https://wa.me/' + (CFG.wa || '77787586354');
   var LS = window.localStorage, SS = window.sessionStorage;
   function get(s, k) { try { return JSON.parse(s.getItem(k) || 'null'); } catch (e) { return null; } }
   function set(s, k, v) { try { s.setItem(k, JSON.stringify(v)); } catch (e) {} }
 
   /* ---------- UTM и источник визита: сохраняем между страницами (90 дней) ---------- */
   var KEYS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'gclid', 'yclid', 'fbclid'];
+  function noConsent() { try { return LS.getItem('eq_consent') === 'denied'; } catch (e) { return false; } }
   (function captureUtm() {
+    if (noConsent()) { try { LS.removeItem('eq_utm'); LS.removeItem('eq_src'); } catch (e) {} return; }
     var q = new URLSearchParams(location.search), u = {}, any = false;
     KEYS.forEach(function (k) { var v = q.get(k); if (v) { u[k] = v.slice(0, 200); any = true; } });
     if (any) set(LS, 'eq_utm', {v: u, t: Date.now()});
     var ref = document.referrer && document.referrer.indexOf(location.host) < 0 ? document.referrer : '';
-    if (!get(SS, 'eq_land')) set(SS, 'eq_land', {page: location.href.split('#')[0], ref: ref});
-    if (any || ref) set(LS, 'eq_src', {page: location.href.split('#')[0], ref: ref, t: Date.now()});
+    var ch = channelOf(ref, any ? u : {});
+    if (!get(SS, 'eq_land')) {
+      set(SS, 'eq_land', {page: location.href.split('#')[0], ref: ref, ch: ch});
+      // один раз за визит: канал прихода (без персональных данных) — для отчётов по нейросетям и поиску
+      // traffic_source отправляет общий eq-track.js (если он подключён) — здесь только запасной вариант
+      try { if (CFG.gtm && !window.EQT) (window.dataLayer = window.dataLayer || []).push({event: 'traffic_source', traffic_channel: ch, landing_page: location.pathname}); } catch (e) {}
+    }
+    if (any || ref) set(LS, 'eq_src', {page: location.href.split('#')[0], ref: ref, ch: ch, t: Date.now()});
   })();
+  /* канал прихода: нейросети, поиск, реклама. Часть переходов из нейросетей приходит без referrer — они попадут в «Прямой заход». */
+  function channelOf(ref, u) {
+    var h = ''; try { h = ref ? new URL(ref).hostname.replace(/^www\./, '') : ''; } catch (e) {}
+    var s = String(u.utm_source || '').toLowerCase(), m = String(u.utm_medium || '').toLowerCase();
+    if (u.gclid || /cpc|ppc|paid/.test(m) && /google/.test(s)) return 'Google Ads';
+    if (u.yclid) return 'Яндекс Директ';
+    var ai = [[/(^|\.)(chatgpt\.com|chat\.openai\.com|openai\.com)$/, /chatgpt|openai/, 'ChatGPT'],
+              [/(^|\.)(gemini\.google\.com|bard\.google\.com)$/, /gemini|bard/, 'Gemini'],
+              [/(^|\.)perplexity\.ai$/, /perplexity/, 'Perplexity'],
+              [/(^|\.)claude\.ai$/, /claude|anthropic/, 'Claude'],
+              [/(^|\.)(copilot\.microsoft\.com|copilot\.cloud\.microsoft)$/, /copilot/, 'Microsoft Copilot'],
+              [/(^|\.)(deepseek\.com|chat\.deepseek\.com)$/, /deepseek/, 'DeepSeek'],
+              [/(^|\.)(alice\.yandex\.ru)$/, /alice|alisa/, 'Алиса (Яндекс)']];
+    for (var i = 0; i < ai.length; i++) if (ai[i][0].test(h) || ai[i][1].test(s)) return ai[i][2];
+    if (s) return 'Метка: ' + s.slice(0, 40);
+    if (/(^|\.)google\./.test(h)) return 'Google Organic';
+    if (/(^|\.)bing\.com$/.test(h)) return 'Bing Organic';
+    if (/(^|\.)(yandex\.|ya\.ru)/.test(h)) return 'Яндекс Organic';
+    if (/(instagram|facebook|threads|tiktok|t\.me|telegram|whatsapp|vk\.com|youtube)/.test(h)) return 'Соцсети: ' + h;
+    if (h) return 'Сайт: ' + h;
+    return 'Прямой заход';
+  }
+  function channel() { if (window.EQT) return EQT.attr().ch || 'Прямой заход'; var l = get(SS, 'eq_land') || {}, s = get(LS, 'eq_src') || {}; return s.ch || l.ch || 'Прямой заход'; }
   function utm() { var x = get(LS, 'eq_utm'); return x && Date.now() - x.t < 90 * 864e5 ? x.v : {}; }
 
   /* ---------- события аналитики (без дублей) ---------- */
@@ -28,12 +59,21 @@
       if (CFG.gtm) { (window.dataLayer = window.dataLayer || []).push(Object.assign({event: name}, params)); }
       else if (window.gtag) { gtag('event', name, params); }
     } catch (e) {}
+    try { if (CFG.ym && window.ym) ym(CFG.ym, 'reachGoal', name, params); } catch (e) {}
   }
   function adsConv(kind, extra) {
     var c = (CFG.conv || {})[kind];
     if (c && window.gtag) try { gtag('event', 'conversion', Object.assign({send_to: c}, extra || {})); } catch (e) {}
   }
   window.EQ = {ev: ev};
+  // одна заявка = одно событие generate_lead (помним последние 50 ID заявок, в т.ч. между вкладками и перезагрузками)
+  function firstLead(id) {
+    if (!id) return false;
+    var done = get(LS, 'eq_leads') || [];
+    if (done.indexOf(id) >= 0) return false;
+    done.push(id); set(LS, 'eq_leads', done.slice(-50));
+    return true;
+  }
 
   document.addEventListener('click', function (e) {
     var a = e.target.closest && e.target.closest('a');
@@ -49,8 +89,8 @@
     var id = 'lf' + Math.random().toString(36).slice(2, 7);
     return '<form class="lf" data-lead novalidate>' +
       (o.title ? '<div class="lf-t">' + o.title + '</div>' : '') +
-      '<label for="' + id + 'n">Какое оборудование вам необходимо?<textarea id="' + id + 'n" name="need" rows="2" maxlength="2000" placeholder="' + esc(o.ph || 'Например: линия газоблоков 100 м³/сутки или ссылка/модель') + '">' + (o.need ? esc(o.need) : '') + '</textarea></label>' +
-      '<label for="' + id + 'p">Номер телефона<input id="' + id + 'p" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+7 7__ ___ __ __" required></label>' +
+      '<label for="' + id + 'p">Ваш номер телефона<input id="' + id + 'p" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+7 7__ ___ __ __" required></label>' +
+      '<label for="' + id + 'n">Какое оборудование нужно? <small>(необязательно)</small><input id="' + id + 'n" name="need" maxlength="2000" placeholder="' + esc(o.ph || 'Например: линия газоблоков') + '" value="' + (o.need ? esc(o.need) : '') + '"></label>' +
       '<label class="lf-file" for="' + id + 'f"><input id="' + id + 'f" name="file" type="file" accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt"><span>📎 Прикрепить фото или ТЗ <small>(необязательно, до 10 МБ)</small></span></label>' +
       '<input type="hidden" name="product" value="' + esc(o.product || '') + '">' +
       '<input class="lf-hp" name="website" tabindex="-1" autocomplete="off" aria-hidden="true">' +
@@ -74,7 +114,39 @@
   function waText(need, phone, product) {
     return 'Здравствуйте! Заявка с сайта equipcngroup.com\nЧто нужно: ' + (need || '—') + (product ? '\nТовар: ' + product : '') + '\nТелефон: ' + phone;
   }
-  function send(payload) {
+  var FS = /formsubmit\.co/.test(CFG.endpoint || '');
+  // FormSubmit: заявка приходит письмом на почту (Gmail), файл — вложением
+  function sendMail(p, file) {
+    var u = p.utm || {}, fd = new FormData();
+    var id = 'L' + Date.now().toString(36).toUpperCase();
+    fd.append('_subject', 'Заявка с сайта equipcngroup.com: ' + String(p.product || p.need || 'оборудование').slice(0, 60));
+    fd.append('_template', 'table');
+    fd.append('_captcha', 'false');
+    fd.append('_honey', p.website || '');
+    fd.append('Телефон', p.phone);
+    fd.append('Что нужно', p.need || '—');
+    if (p.product) fd.append('Товар', p.product);
+    fd.append('Страница заявки', p.page);
+    if (p.landing && !window.EQT) fd.append('Первая страница визита', p.landing);
+    if (p.referrer && !window.EQT) fd.append('Откуда пришёл', p.referrer);
+    if (window.EQT) { // единая атрибуция для всех сайтов: канал, UTM, gclid, oppref, страница входа, referrer
+      var F = EQT.fields(); Object.keys(F).forEach(function (k) { if (k !== 'Страница заявки' && k !== 'Устройство' && F[k]) fd.append(k, F[k]); });
+    } else {
+      if (p.channel) fd.append('Канал', p.channel);
+      var us = Object.keys(u).map(function (k) { return k + '=' + u[k]; }).join(', ');
+      if (us) fd.append('UTM', us);
+    }
+    fd.append('Устройство', p.device || '');
+    fd.append('ID заявки', id);
+    if (file) fd.append('attachment', file, file.name);
+    var ac = window.AbortController ? new AbortController() : null;
+    if (ac) setTimeout(function () { ac.abort(); }, 45000);
+    return fetch(CFG.endpoint, {method: 'POST', headers: {'Accept': 'application/json'}, body: fd, signal: ac ? ac.signal : undefined})
+      .then(function (r) { return r.json(); })
+      .then(function (r) { return {ok: !!r && String(r.success) === 'true', id: id, error: r && r.message}; });
+  }
+  function send(payload, file) {
+    if (FS) return sendMail(payload, file);
     return fetch(CFG.endpoint, {method: 'POST', headers: {'Content-Type': 'text/plain;charset=utf-8'}, body: JSON.stringify(payload), redirect: 'follow'})
       .then(function (r) { return r.json(); });
   }
@@ -83,7 +155,7 @@
     var q = get(LS, 'eq_queue') || [];
     if (!q.length || !CFG.endpoint) return;
     set(LS, 'eq_queue', []);
-    q.forEach(function (p) { send(p).then(function (r) { if (r && r.ok) ev('generate_lead', {lead_id: r.id, retry: true}); }).catch(function () { var x = get(LS, 'eq_queue') || []; x.push(p); set(LS, 'eq_queue', x); }); });
+    q.forEach(function (p) { send(p).then(function (r) { if (r && r.ok) { if (window.EQT) EQT.lead(r.id, 'retry'); else if (firstLead(r.id)) { ev('generate_lead', {lead_id: r.id, transaction_id: r.id, retry: true}); adsConv('form', {transaction_id: r.id}); } } }).catch(function () { var x = get(LS, 'eq_queue') || []; x.push(p); set(LS, 'eq_queue', x); }); });
   })();
 
   function bind(f) {
@@ -101,7 +173,6 @@
       var file = fileIn && fileIn.files[0];
       out.className = 'lf-out';
       if (phone.replace(/\D/g, '').length < 10) { out.textContent = 'Укажите номер телефона, чтобы мы могли с вами связаться.'; out.classList.add('err'); f.phone.focus(); return; }
-      if (!need && !product && !file) { out.textContent = 'Напишите, какое оборудование нужно, или прикрепите фото.'; out.classList.add('err'); f.need.focus(); return; }
       var wa = WA + '?text=' + encodeURIComponent(waText(need, phone, product));
       if (!CFG.endpoint) { // приём заявок ещё не подключён — передаём заявку через WhatsApp
         out.innerHTML = 'Остался один шаг: <a class="btn btn-main" target="_blank" rel="noopener" href="' + wa + '">Отправить заявку в WhatsApp</a>';
@@ -109,18 +180,16 @@
       }
       btn.disabled = true; btn.textContent = 'Отправляем…';
       var land = get(SS, 'eq_land') || {}, src = get(LS, 'eq_src') || {};
-      readFile(file).then(function (fd) {
+      (FS ? (file && file.size > 10 * 1024 * 1024 ? Promise.reject('size') : Promise.resolve(null)) : readFile(file)).then(function (fd) {
         var p = {need: need, phone: phone, product: product, page: location.href.split('#')[0], landing: src.page || land.page || '',
           referrer: src.ref || land.ref || '', utm: utm(), device: (matchMedia('(max-width:820px)').matches ? 'mobile' : 'desktop') + ' · ' + navigator.language,
-          website: f.website ? f.website.value : '', t_fill: Date.now() - t0};
+          website: f.website ? f.website.value : '', t_fill: Date.now() - t0, channel: channel()};
         if (fd) { p.file_name = fd.name; p.file_type = fd.type; p.file_b64 = fd.b64; }
-        return send(p).catch(function (err) { var x = get(LS, 'eq_queue') || []; delete p.file_b64; x.push(p); set(LS, 'eq_queue', x); throw err; });
+        return send(p, file).catch(function (err) { var x = get(LS, 'eq_queue') || []; delete p.file_b64; x.push(p); set(LS, 'eq_queue', x); throw err; });
       }).then(function (r) {
         if (!r || !r.ok) throw new Error(r && r.error || 'server');
-        var done = get(SS, 'eq_leads') || [];
-        if (done.indexOf(r.id) < 0) { // одна заявка = одна конверсия
-          done.push(r.id); set(SS, 'eq_leads', done);
-          ev('generate_lead', {lead_id: r.id, form_location: formPlace(f), currency: 'KZT', value: 1});
+        if (window.EQT ? EQT.lead(r.id, formPlace(f)) && false : firstLead(r.id)) { // одна заявка = одна конверсия (EQT.lead сам шлёт generate_lead)
+          ev('generate_lead', {lead_id: r.id, transaction_id: r.id, form_location: formPlace(f), currency: 'KZT', value: 1, traffic_channel: channel()});
           adsConv('form', {transaction_id: r.id});
         }
         f.innerHTML = '<div class="lf-ok"><b>Спасибо! Ваша заявка принята.</b><p>Наш специалист свяжется с вами для уточнения деталей.</p>' +
@@ -155,7 +224,7 @@
   /* ---------- блок доверия: проекты, отзывы, команда, видео, реквизиты из Google Таблицы ---------- */
   function trust() {
     var box = document.getElementById('trust');
-    if (!box || !CFG.endpoint) return;
+    if (!box || !CFG.endpoint || FS) return;
     fetch(CFG.endpoint + '?content=1').then(function (r) { return r.json(); }).then(function (d) {
       if (!d || !d.ok) return;
       var h = '';
